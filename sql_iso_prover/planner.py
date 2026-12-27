@@ -20,6 +20,7 @@ class FixAction:
 class PlanReport:
     result: AnalysisResult
     fixes: list[FixAction] = field(default_factory=list)
+    dynamic_results: list[object] = field(default_factory=list)
 
 
 def _candidate_fixes_for_anomaly(idx: int, anomaly: Anomaly) -> list[tuple[str, str, str, int, str]]:
@@ -103,7 +104,6 @@ def _candidate_fixes_for_anomaly(idx: int, anomaly: Anomaly) -> list[tuple[str, 
             f"Raise isolation for {tx_key} from READ COMMITTED to SNAPSHOT ISOLATION or SERIALIZABLE",
         ))
 
-    # Global SERIALIZABLE escalation covers all non-deadlock anomalies.
     out.append((
         "ser:__all__",
         "SERIALIZABLE",
@@ -115,7 +115,7 @@ def _candidate_fixes_for_anomaly(idx: int, anomaly: Anomaly) -> list[tuple[str, 
 
 
 def solve_min_pivot_fix(result: AnalysisResult) -> list[FixAction]:
-    """Exact branch-and-bound Minimum Hitting Set over candidate fixes."""
+    """Exact branch-and-bound Minimum Hitting Set minimizing (total_cost, len(chosen))."""
     anomalies = result.anomalies
     if not anomalies:
         return []
@@ -133,28 +133,27 @@ def solve_min_pivot_fix(result: AnalysisResult) -> list[FixAction]:
         FixAction(id=fid, strategy=s, target=t, cost=c, description=d, covers=frozenset(cov))
         for fid, (s, t, c, d, cov) in raw_map.items()
     ]
-    candidates.sort(key=lambda f: (-len(f.covers), f.cost, f.id))
+    candidates.sort(key=lambda f: (f.cost, -len(f.covers), f.id))
 
     all_mask = (1 << len(anomalies)) - 1
     cand_masks = [sum(1 << i for i in f.covers) for f in candidates]
 
-    best_score: tuple[int, int] = (len(candidates) + 1, 10**9)
+    best_score: tuple[int, int] = (10**9, len(candidates) + 1)
     best_indices: list[int] = []
 
     def search(covered_mask: int, chosen: list[int], total_cost: int) -> None:
         nonlocal best_score, best_indices
         if covered_mask == all_mask:
-            score = (len(chosen), total_cost)
+            score = (total_cost, len(chosen))
             if score < best_score:
                 best_score = score
                 best_indices = list(chosen)
             return
-        if len(chosen) >= best_score[0]:
+        if total_cost > best_score[0]:
             return
-        if len(chosen) == best_score[0] - 1 and total_cost >= best_score[1]:
+        if total_cost == best_score[0] and len(chosen) >= best_score[1]:
             return
 
-        # Branch on the uncovered anomaly with the fewest covering candidates (MRV heuristic).
         uncovered = all_mask & ~covered_mask
         target_bit = -1
         best_branching = len(candidates) + 1
@@ -171,12 +170,17 @@ def solve_min_pivot_fix(result: AnalysisResult) -> list[FixAction]:
             return
 
         options = [idx for idx, m in enumerate(cand_masks) if m & target_bit]
-        options.sort(key=lambda idx: (-(bin(cand_masks[idx] & uncovered).count("1")), candidates[idx].cost, idx))
+        options.sort(key=lambda idx: (candidates[idx].cost, -bin(cand_masks[idx] & uncovered).count("1"), idx))
         for idx in options:
             if idx in chosen:
                 continue
+            next_cost = total_cost + candidates[idx].cost
+            if next_cost > best_score[0]:
+                continue
+            if next_cost == best_score[0] and len(chosen) + 1 >= best_score[1]:
+                continue
             chosen.append(idx)
-            search(covered_mask | cand_masks[idx], chosen, total_cost + candidates[idx].cost)
+            search(covered_mask | cand_masks[idx], chosen, next_cost)
             chosen.pop()
 
     search(0, [], 0)
@@ -186,7 +190,7 @@ def solve_min_pivot_fix(result: AnalysisResult) -> list[FixAction]:
 def format_text(report: PlanReport, warnings: list[object] | None = None) -> str:
     res = report.result
     lines: list[str] = []
-    lines.append(f"Isolation Level: {res.isolation.value}")
+    lines.append(f"Engine: {res.engine.value} | Isolation Level: {res.isolation.value}")
     lines.append(
         f"DSG: {len(res.dsg.nodes)} tx node(s), {len(res.dsg.edges)} edge(s) "
         f"[pruned: col={res.dsg.pruned_column_disjoint}, pred={res.dsg.pruned_disjoint}, guard={res.dsg.pruned_guarded}]"
@@ -214,11 +218,21 @@ def format_text(report: PlanReport, warnings: list[object] | None = None) -> str
             lines.append(f"     Schedule: {a.counter_example}")
 
     if report.fixes:
+        total_cost = sum(f.cost for f in report.fixes)
         lines.append("")
-        lines.append(f"Minimum Pivot Fix ({len(report.fixes)} action(s)):")
+        lines.append(f"Minimum Pivot Fix ({len(report.fixes)} action(s), total cost={total_cost}):")
         for f in report.fixes:
             covered = ", ".join(str(i + 1) for i in sorted(f.covers))
-            lines.append(f"  - [{f.strategy}] {f.description} (covers anomaly #{covered})")
+            lines.append(f"  - [{f.strategy}] (cost={f.cost}) {f.description} (covers anomaly #{covered})")
+
+    if report.dynamic_results:
+        lines.append("")
+        lines.append("Dynamic Verification:")
+        for dr in report.dynamic_results:
+            status = "REPRODUCED" if getattr(dr, "reproduced", False) else "NOT REPRODUCED"
+            kind = getattr(dr, "anomaly_kind", "UNKNOWN")
+            details = getattr(dr, "details", "")
+            lines.append(f"  - [{status}] {kind}: {details}")
 
     return "\n".join(lines)
 
@@ -226,6 +240,7 @@ def format_text(report: PlanReport, warnings: list[object] | None = None) -> str
 def format_json(report: PlanReport, warnings: list[object] | None = None) -> str:
     res = report.result
     payload = {
+        "engine": res.engine.value,
         "isolation": res.isolation.value,
         "dsg": {
             "nodes": res.dsg.nodes,
@@ -278,6 +293,15 @@ def format_json(report: PlanReport, warnings: list[object] | None = None) -> str
             for f in report.fixes
         ],
     }
+    if report.dynamic_results:
+        payload["dynamic_verification"] = [
+            {
+                "anomaly_kind": getattr(dr, "anomaly_kind", "UNKNOWN"),
+                "reproduced": getattr(dr, "reproduced", False),
+                "details": getattr(dr, "details", ""),
+            }
+            for dr in report.dynamic_results
+        ]
     return json.dumps(payload, indent=2)
 
 

@@ -5,8 +5,10 @@ from pathlib import Path
 import sys
 
 from .analyzer import IsolationLevel, analyze_transactions
+from .dsg import DbEngine
 from .planner import PlanReport, format_dot, format_json, format_text, solve_min_pivot_fix
 from .py_extractor import extract_from_python_file
+from .repro import generate_repro_script, verify_dynamic
 from .sql_parser import parse_sql
 
 
@@ -28,6 +30,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Isolation level: RC, SI (default), or SERIALIZABLE",
     )
     p.add_argument(
+        "--engine",
+        default="postgres",
+        choices=("postgres", "mysql-innodb", "sqlite-wal"),
+        help="Database engine semantics profile (default: postgres)",
+    )
+    p.add_argument(
         "--format",
         choices=("text", "json", "dot"),
         default="text",
@@ -37,6 +45,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--compare-levels",
         action="store_true",
         help="Evaluate READ COMMITTED, SNAPSHOT ISOLATION, and SERIALIZABLE side by side",
+    )
+    p.add_argument(
+        "--emit-repro",
+        type=Path,
+        default=None,
+        help="Write standalone Python concurrency reproducer script to PATH",
+    )
+    p.add_argument(
+        "--verify-dynamic",
+        action="store_true",
+        help="Execute synthesized concurrency reproducer(s) against SQLite/threading",
     )
     return p
 
@@ -48,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     parsed = _load_input(args.input)
+    engine = DbEngine.parse(args.engine)
 
     if args.compare_levels:
         sections: list[str] = []
@@ -56,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
             IsolationLevel.SNAPSHOT_ISOLATION,
             IsolationLevel.SERIALIZABLE,
         ):
-            res = analyze_transactions(parsed.transactions, parsed.schema, isolation=level)
+            res = analyze_transactions(parsed.transactions, parsed.schema, isolation=level, engine=engine)
             report = PlanReport(result=res, fixes=solve_min_pivot_fix(res))
             sections.append(format_text(report, parsed.warnings if level == IsolationLevel.READ_COMMITTED else None))
         print("\n" + ("\n" + "=" * 72 + "\n").join(sections))
@@ -68,8 +88,15 @@ def main(argv: list[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return 2
 
-    res = analyze_transactions(parsed.transactions, parsed.schema, isolation=iso)
+    res = analyze_transactions(parsed.transactions, parsed.schema, isolation=iso, engine=engine)
     report = PlanReport(result=res, fixes=solve_min_pivot_fix(res))
+
+    if args.emit_repro is not None:
+        script = generate_repro_script(report, parsed.schema)
+        args.emit_repro.write_text(script, encoding="utf-8")
+
+    if args.verify_dynamic and res.anomalies:
+        report.dynamic_results = verify_dynamic(report, parsed.schema)
 
     if args.format == "json":
         print(format_json(report, parsed.warnings))

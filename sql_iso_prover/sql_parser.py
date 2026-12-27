@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
 
 from .lexer import Token, TokenKind, tokenize
-from .predicates import LiteralVal, PredicateAtom, PredicateFormula
+from .predicates import LiteralVal, PredicateAtom, PredicateFormula, negate_dnf
 
 VERSION_COLUMNS = {"version", "ver", "rev", "revision", "etag", "row_version"}
+_CLAUSE_STOP_KWS = ("FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "FOR", "UNION", "INTERSECT", "EXCEPT", "RETURNING")
 
 
 @dataclass
@@ -60,7 +60,7 @@ class Statement:
     read_cols: dict[str, set[str]] = field(default_factory=dict)
     write_cols: dict[str, set[str]] = field(default_factory=dict)
     predicate: PredicateFormula = field(default_factory=PredicateFormula)
-    lock_mode: str | None = None  # "FOR UPDATE", "FOR NO KEY UPDATE", "FOR SHARE", "FOR KEY SHARE"
+    lock_mode: str | None = None
     has_aggregate: bool = False
     is_rmw_link: bool = False
     rmw_source_var: str | None = None
@@ -69,8 +69,11 @@ class Statement:
     assigned_values: dict[str, LiteralVal | None] = field(default_factory=dict)
     inserted_values: dict[str, LiteralVal | None] = field(default_factory=dict)
     on_conflict_cols: list[str] = field(default_factory=list)
-    on_conflict_action: str | None = None  # "DO NOTHING" or "DO UPDATE"
+    on_conflict_action: str | None = None
     all_cols_read: bool = False
+    subqueries: list[Statement] = field(default_factory=list)
+    is_exists_subquery: bool = False
+    is_derived_table: bool = False
 
     @property
     def primary_table(self) -> str:
@@ -78,10 +81,26 @@ class Statement:
 
     def read_columns_for(self, table: str) -> set[str]:
         t = table.lower()
-        return self.read_cols.get(t, set()) | self.predicate.columns_for_table(t)
+        cols = set(self.read_cols.get(t, set())) | self.predicate.columns_for_table(t)
+        for sq in self.subqueries:
+            if t in sq.tables:
+                cols |= sq.read_columns_for(t)
+        return cols
 
     def write_columns_for(self, table: str) -> set[str]:
         return self.write_cols.get(table.lower(), set())
+
+    def predicate_for_table(self, table: str) -> PredicateFormula:
+        t = table.lower()
+        base = self.predicate.filter_for_table(t)
+        if not base.is_unrestricted:
+            return base
+        for sq in self.subqueries:
+            if t in sq.tables:
+                sp = sq.predicate_for_table(t)
+                if not sp.is_unrestricted:
+                    return sp
+        return PredicateFormula()
 
 
 @dataclass
@@ -89,6 +108,7 @@ class Transaction:
     name: str
     statements: list[Statement] = field(default_factory=list)
     isolation_hint: str | None = None
+    begin_mode: str | None = None  # "DEFERRED", "IMMEDIATE", "EXCLUSIVE"
     source: str = "sql"
 
 
@@ -114,6 +134,7 @@ class _Parser:
         self.result = ParseResult()
         self._current_tx: Transaction | None = None
         self._auto_tx_count = 0
+        self._cte_map: dict[str, list[Statement]] = {}
 
     def peek(self, offset: int = 0) -> Token:
         idx = self.pos + offset
@@ -168,6 +189,25 @@ class _Parser:
             if tok.kind == TokenKind.PUNCT and tok.value == ";":
                 break
 
+    def _consume_until_semi_or_rparen(self, inside_parens: bool) -> None:
+        depth = 0
+        while self.peek().kind != TokenKind.EOF:
+            tok = self.peek()
+            if tok.kind == TokenKind.TX_MARKER and not inside_parens:
+                break
+            if tok.kind == TokenKind.PUNCT:
+                if tok.value == "(":
+                    depth += 1
+                elif tok.value == ")":
+                    if inside_parens and depth == 0:
+                        return
+                    if depth > 0:
+                        depth -= 1
+                elif tok.value == ";" and depth == 0:
+                    self.advance()
+                    return
+            self.advance()
+
     def parse(self) -> ParseResult:
         while self.peek().kind != TokenKind.EOF:
             tok = self.peek()
@@ -182,8 +222,10 @@ class _Parser:
             if tok.is_kw("BEGIN", "START"):
                 if self._current_tx is not None and self._current_tx.statements:
                     self._close_tx()
-                self._consume_until_semi()
-                self._ensure_tx()
+                begin_mode = self._parse_begin()
+                tx = self._ensure_tx()
+                if begin_mode is not None:
+                    tx.begin_mode = begin_mode
                 continue
             if tok.is_kw("COMMIT", "END", "ROLLBACK"):
                 self._consume_until_semi()
@@ -196,8 +238,8 @@ class _Parser:
                 self._parse_create()
                 continue
             if tok.is_kw("WITH"):
-                self._warn_unsupported("CTE (WITH clause) is not fully modeled", tok.line)
-                self._consume_until_semi()
+                stmts = self._parse_with()
+                self._ensure_tx().statements.extend(stmts)
                 continue
             if tok.is_kw("SELECT"):
                 stmt = self._parse_select()
@@ -218,6 +260,101 @@ class _Parser:
             self._consume_until_semi()
         self._close_tx()
         return self.result
+
+    def _parse_begin(self) -> str | None:
+        words: list[str] = []
+        while self.peek().kind != TokenKind.EOF:
+            if self.peek().kind == TokenKind.PUNCT and self.peek().value == ";":
+                self.advance()
+                break
+            words.append(self.advance().value.upper())
+        for mode in ("IMMEDIATE", "EXCLUSIVE", "DEFERRED"):
+            if mode in words:
+                return mode
+        return None
+
+    def _parse_with(self) -> list[Statement]:
+        self.advance()  # WITH
+        self.match_kw("RECURSIVE")
+        saved_ctes = dict(self._cte_map)
+        local_ctes: dict[str, list[Statement]] = {}
+        emitted: list[Statement] = []
+
+        try:
+            while self.peek().kind != TokenKind.EOF:
+                if self.peek().kind != TokenKind.IDENT:
+                    break
+                cte_name = self.advance().value.lower()
+                if self.peek().kind == TokenKind.PUNCT and self.peek().value == "(":
+                    self._skip_balanced_parens()
+                if not self.match_kw("AS"):
+                    break
+                self.match_kw("MATERIALIZED")
+                if self.match_kw("NOT"):
+                    self.match_kw("MATERIALIZED")
+                if not self.match_punct("("):
+                    break
+
+                cte_stmts = self._parse_cte_body()
+                self.match_punct(")")
+                local_ctes[cte_name] = cte_stmts
+                self._cte_map[cte_name] = cte_stmts
+
+                for cs in cte_stmts:
+                    if cs.kind in ("INSERT", "UPDATE", "DELETE"):
+                        emitted.append(cs)
+
+                if not self.match_punct(","):
+                    break
+
+            main_stmt: Statement | None = None
+            if self.peek().is_kw("SELECT"):
+                main_stmt = self._parse_select()
+            elif self.peek().is_kw("INSERT"):
+                main_stmt = self._parse_insert()
+            elif self.peek().is_kw("UPDATE"):
+                main_stmt = self._parse_update()
+            elif self.peek().is_kw("DELETE"):
+                main_stmt = self._parse_delete()
+
+            if main_stmt is not None:
+                # For SELECT-only CTEs, attach referenced read CTEs as subqueries if not already resolved.
+                if not emitted:
+                    for cte_name, cte_stmts in local_ctes.items():
+                        for cs in cte_stmts:
+                            if cs.kind == "SELECT" and cs not in main_stmt.subqueries:
+                                main_stmt.subqueries.append(cs)
+                                for tbl in cs.tables:
+                                    if tbl not in main_stmt.tables:
+                                        main_stmt.tables.append(tbl)
+                                    for c in cs.read_columns_for(tbl):
+                                        main_stmt.read_cols.setdefault(tbl, set()).add(c)
+                emitted.append(main_stmt)
+            return emitted
+        finally:
+            self._cte_map = saved_ctes
+
+    def _parse_cte_body(self) -> list[Statement]:
+        stmts: list[Statement] = []
+        if self.peek().is_kw("SELECT"):
+            stmts.append(self._parse_select(inside_parens=True))
+        elif self.peek().is_kw("INSERT"):
+            stmts.append(self._parse_insert(inside_parens=True))
+        elif self.peek().is_kw("UPDATE"):
+            stmts.append(self._parse_update(inside_parens=True))
+        elif self.peek().is_kw("DELETE"):
+            stmts.append(self._parse_delete(inside_parens=True))
+        else:
+            self._consume_until_semi_or_rparen(inside_parens=True)
+        # Skip any trailing UNION/INTERSECT/EXCEPT branches inside the CTE body.
+        while self.peek().is_kw("UNION", "INTERSECT", "EXCEPT"):
+            self.advance()
+            self.match_kw("ALL")
+            if self.peek().is_kw("SELECT"):
+                stmts.append(self._parse_select(inside_parens=True))
+            else:
+                self._consume_until_semi_or_rparen(inside_parens=True)
+        return stmts
 
     def _parse_set(self) -> None:
         words: list[str] = []
@@ -405,15 +542,37 @@ class _Parser:
             return LiteralVal("null", None)
         return None
 
-    def _parse_select(self) -> Statement:
+    def _merge_subquery(self, parent: Statement, sub: Statement, is_exists: bool = False, is_derived: bool = False) -> None:
+        sub.is_exists_subquery = is_exists
+        sub.is_derived_table = is_derived
+        parent.subqueries.append(sub)
+        for tbl in sub.tables:
+            if tbl not in parent.tables:
+                parent.tables.append(tbl)
+            for col in sub.read_columns_for(tbl):
+                parent.read_cols.setdefault(tbl, set()).add(col)
+
+    def _parse_select(self, inside_parens: bool = False) -> Statement:
         start_tok = self.advance()
         stmt = Statement(kind="SELECT", line=start_tok.line)
 
         select_exprs: list[tuple[str, str]] = []
-        while self.peek().kind != TokenKind.EOF and not self.peek().is_kw(
-            "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "FOR", "UNION"
-        ) and not (self.peek().kind == TokenKind.PUNCT and self.peek().value == ";"):
+        paren_depth = 0
+        while self.peek().kind != TokenKind.EOF:
             tok = self.peek()
+            if paren_depth == 0 and tok.is_kw(*_CLAUSE_STOP_KWS):
+                break
+            if tok.kind == TokenKind.PUNCT and tok.value == ";" and paren_depth == 0:
+                break
+            if tok.kind == TokenKind.PUNCT and tok.value == ")":
+                if paren_depth == 0:
+                    if inside_parens:
+                        break
+                    self.advance()
+                    continue
+                paren_depth -= 1
+                self.advance()
+                continue
             if tok.is_kw("OVER"):
                 self._warn_unsupported("Window function (OVER clause) is not fully modeled", tok.line)
                 self.advance()
@@ -450,16 +609,27 @@ class _Parser:
                     if self.peek().kind == TokenKind.IDENT:
                         self.advance()
                 continue
+            if tok.kind == TokenKind.PUNCT and tok.value == "(":
+                self.advance()
+                if self.peek().is_kw("SELECT"):
+                    sub = self._parse_select(inside_parens=True)
+                    self._merge_subquery(stmt, sub)
+                    self.match_punct(")")
+                else:
+                    paren_depth += 1
+                continue
             self.advance()
 
         if self.match_kw("FROM"):
-            self._parse_from_clause(stmt)
+            self._parse_from_clause(stmt, inside_parens=inside_parens)
 
         if self.match_kw("WHERE"):
             stmt.predicate = self._parse_predicate(stmt)
 
         while self.peek().kind != TokenKind.EOF:
             tok = self.peek()
+            if inside_parens and tok.kind == TokenKind.PUNCT and tok.value == ")":
+                break
             if tok.kind == TokenKind.PUNCT and tok.value == ";":
                 self.advance()
                 break
@@ -479,6 +649,8 @@ class _Parser:
                 self._skip_lock_options()
                 continue
             if tok.is_kw("UNION", "INTERSECT", "EXCEPT"):
+                if inside_parens:
+                    break
                 self._warn_unsupported(f"Compound query ({tok.value}) is simplified", tok.line)
             if tok.is_kw("SELECT") and tok.line != start_tok.line:
                 break
@@ -492,7 +664,8 @@ class _Parser:
         for tbl_alias, col in select_exprs:
             real_tbl = self._resolve_table(tbl_alias, stmt.table_aliases, default_tbl)
             if real_tbl and col not in ("true", "false", "null", "case", "when", "then", "else", "end"):
-                stmt.read_cols.setdefault(real_tbl, set()).add(col)
+                if real_tbl not in self._cte_map:
+                    stmt.read_cols.setdefault(real_tbl, set()).add(col)
 
         if stmt.all_cols_read and stmt.tables:
             for tbl in stmt.tables:
@@ -519,20 +692,35 @@ class _Parser:
             else:
                 self.advance()
 
-    def _parse_from_clause(self, stmt: Statement) -> None:
+    def _parse_from_clause(self, stmt: Statement, inside_parens: bool = False) -> None:
         while self.peek().kind != TokenKind.EOF:
-            if self.peek().is_kw("WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "FOR", "UNION"):
+            if inside_parens and self.peek().kind == TokenKind.PUNCT and self.peek().value == ")":
+                break
+            if self.peek().is_kw("WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "FOR", "UNION", "INTERSECT", "EXCEPT"):
                 break
             if self.peek().kind == TokenKind.PUNCT and self.peek().value == ";":
                 break
             if self.peek().kind == TokenKind.PUNCT and self.peek().value == "(":
-                self._warn_unsupported("Derived table subquery in FROM is not modeled", self.peek().line)
-                self._skip_balanced_parens()
-                if self.match_kw("AS") or (
-                    self.peek().kind == TokenKind.IDENT
-                    and not self.peek().is_kw("WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "ON")
-                ):
+                self.advance()
+                derived_sub: Statement | None = None
+                if self.peek().is_kw("SELECT"):
+                    derived_sub = self._parse_select(inside_parens=True)
+                    self._merge_subquery(stmt, derived_sub, is_derived=True)
+                else:
+                    self._skip_subquery_inside_parens()
+                    derived_sub = None
+                if self.peek().kind == TokenKind.PUNCT and self.peek().value == ")":
                     self.advance()
+                alias_name = ""
+                if self.match_kw("AS"):
+                    if self.peek().kind == TokenKind.IDENT:
+                        alias_name = self.advance().value.lower()
+                elif self.peek().kind == TokenKind.IDENT and not self.peek().is_kw(
+                    "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "ON", "GROUP", "ORDER", "LIMIT", "FOR"
+                ):
+                    alias_name = self.advance().value.lower()
+                if derived_sub is not None and alias_name and derived_sub.primary_table:
+                    stmt.table_aliases[alias_name] = derived_sub.primary_table
                 continue
             if self.peek().is_kw("INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER", "JOIN", "NATURAL"):
                 self.advance()
@@ -549,17 +737,30 @@ class _Parser:
                 continue
             if self.peek().kind == TokenKind.IDENT:
                 tbl = self._parse_table_name()
-                if tbl not in stmt.tables:
-                    stmt.tables.append(tbl)
-                stmt.table_aliases[tbl] = tbl
+                alias_name = ""
                 if self.match_kw("AS"):
                     if self.peek().kind == TokenKind.IDENT:
-                        stmt.table_aliases[self.advance().value.lower()] = tbl
+                        alias_name = self.advance().value.lower()
                 elif self.peek().kind == TokenKind.IDENT and not self.peek().is_kw(
                     "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "ON",
-                    "GROUP", "HAVING", "ORDER", "LIMIT", "FOR", "UNION", "SET", "OUTER", "NATURAL"
+                    "GROUP", "HAVING", "ORDER", "LIMIT", "FOR", "UNION", "SET", "OUTER",
+                    "NATURAL", "INTERSECT", "EXCEPT",
                 ):
-                    stmt.table_aliases[self.advance().value.lower()] = tbl
+                    alias_name = self.advance().value.lower()
+
+                if tbl in self._cte_map:
+                    for cte_stmt in self._cte_map[tbl]:
+                        self._merge_subquery(stmt, cte_stmt)
+                        if alias_name and cte_stmt.primary_table:
+                            stmt.table_aliases[alias_name] = cte_stmt.primary_table
+                        if cte_stmt.primary_table:
+                            stmt.table_aliases[tbl] = cte_stmt.primary_table
+                else:
+                    if tbl not in stmt.tables:
+                        stmt.tables.append(tbl)
+                    stmt.table_aliases[tbl] = tbl
+                    if alias_name:
+                        stmt.table_aliases[alias_name] = tbl
                 continue
             break
 
@@ -571,7 +772,7 @@ class _Parser:
                 "GROUP", "HAVING", "ORDER", "LIMIT", "FOR", "UNION", "NATURAL"
             ):
                 break
-            if self.peek().kind == TokenKind.PUNCT and self.peek().value in (";", ","):
+            if self.peek().kind == TokenKind.PUNCT and self.peek().value in (";", ",", ")"):
                 break
             if self.peek().kind == TokenKind.IDENT and not self.peek().is_kw("AND", "OR", "NOT"):
                 refs.append(self._parse_col_ref())
@@ -625,90 +826,227 @@ class _Parser:
         out: list[tuple[PredicateAtom, ...]] = []
         for ca in a:
             for cb in b:
-                if len(out) >= 16:
+                if len(out) >= 32:
                     return out
                 out.append(ca + cb)
         return out
+
+    def _parse_linear_expr(
+        self,
+        stmt: Statement,
+        all_cols: set[tuple[str, str]],
+    ) -> tuple[dict[tuple[str, str], int], float, LiteralVal | None] | None:
+        """Parse sum of signed column refs and numeric literals into (coeffs, const, single_lit)."""
+        coeffs: dict[tuple[str, str], int] = {}
+        const = 0.0
+        terms = 0
+        single_lit: LiteralVal | None = None
+
+        sign = 1
+        while True:
+            if self.peek().kind == TokenKind.OP and self.peek().value in ("+", "-"):
+                if terms == 0:
+                    sign = -1 if self.advance().value == "-" else 1
+                else:
+                    break
+            tok = self.peek()
+            if tok.kind == TokenKind.IDENT and not tok.is_kw(
+                "AND", "OR", "NOT", "IS", "IN", "BETWEEN", "LIKE", "ILIKE", "TRUE", "FALSE", "NULL",
+                "EXISTS", "SELECT", "FROM", "WHERE", "GROUP", "ORDER", "LIMIT", "FOR", "UNION", "RETURNING",
+            ):
+                tbl_alias, col = self._parse_col_ref()
+                tbl = self._resolve_table(tbl_alias, stmt.table_aliases, stmt.primary_table)
+                all_cols.add((tbl, col))
+                key = (tbl, col)
+                coeffs[key] = coeffs.get(key, 0) + sign
+                if coeffs[key] == 0:
+                    del coeffs[key]
+                terms += 1
+            elif tok.kind == TokenKind.NUMBER:
+                raw = self.advance().value
+                val = float(raw) if "." in raw else int(raw)
+                const += sign * val
+                if terms == 0:
+                    single_lit = LiteralVal("num", sign * val)
+                else:
+                    single_lit = None
+                terms += 1
+            else:
+                if terms == 0:
+                    lit = self._parse_literal()
+                    if lit is not None:
+                        return ({}, 0.0, lit)
+                    return None
+                break
+
+            if self.peek().kind == TokenKind.OP and self.peek().value in ("+", "-"):
+                sign = 1 if self.advance().value == "+" else -1
+                continue
+            break
+
+        if terms == 0:
+            return None
+        if terms == 1 and single_lit is not None:
+            return ({}, const, single_lit)
+        return (coeffs, const, None)
+
+    def _build_comparison_atom(
+        self,
+        lhs: tuple[dict[tuple[str, str], int], float, LiteralVal | None],
+        op: str,
+        rhs: tuple[dict[tuple[str, str], int], float, LiteralVal | None],
+    ) -> list[tuple[PredicateAtom, ...]]:
+        l_coeffs, l_const, l_lit = lhs
+        r_coeffs, r_const, r_lit = rhs
+
+        # Standard column op literal (string, bool, null, param, or number).
+        if len(l_coeffs) == 1 and not r_coeffs and r_lit is not None:
+            (tbl, col), coeff = next(iter(l_coeffs.items()))
+            if coeff == 1 and l_const == 0.0:
+                return [(PredicateAtom(tbl, col, op, value=r_lit),)]
+
+        # Combine lhs - rhs op 0 into normalized coeffs op bound.
+        diff: dict[tuple[str, str], int] = dict(l_coeffs)
+        for k, v in r_coeffs.items():
+            diff[k] = diff.get(k, 0) - v
+            if diff[k] == 0:
+                del diff[k]
+        bound = r_const - l_const
+        num_bound: int | float = int(bound) if float(bound).is_integer() else bound
+
+        if len(diff) == 1:
+            (tbl, col), coeff = next(iter(diff.items()))
+            if coeff == 1:
+                return [(PredicateAtom(tbl, col, op, value=LiteralVal("num", num_bound)),)]
+            if coeff == -1:
+                flip = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "=": "=", "!=": "!="}
+                nb = -num_bound
+                return [(PredicateAtom(tbl, col, flip[op], value=LiteralVal("num", nb)),)]
+
+        if len(diff) == 2:
+            items = list(diff.items())
+            (t1, c1), k1 = items[0]
+            (t2, c2), k2 = items[1]
+            if k1 == 1 and k2 == -1:
+                return [(PredicateAtom(t1, c1, op, value=LiteralVal("num", num_bound), rhs_table=t2, rhs_column=c2),)]
+            if k1 == -1 and k2 == 1:
+                return [(PredicateAtom(t2, c2, op, value=LiteralVal("num", num_bound), rhs_table=t1, rhs_column=c1),)]
+
+        return []
 
     def _parse_pred_factor(
         self,
         stmt: Statement,
         all_cols: set[tuple[str, str]],
     ) -> list[tuple[PredicateAtom, ...]]:
+        if self.match_kw("NOT"):
+            if self.match_kw("EXISTS"):
+                if self.match_punct("(") and self.peek().is_kw("SELECT"):
+                    sub = self._parse_select(inside_parens=True)
+                    self._merge_subquery(stmt, sub, is_exists=True)
+                    self.match_punct(")")
+                else:
+                    self._skip_balanced_parens()
+                return []
+            inner = self._parse_pred_factor(stmt, all_cols)
+            return negate_dnf(inner)
+
+        if self.match_kw("EXISTS"):
+            if self.match_punct("(") and self.peek().is_kw("SELECT"):
+                sub = self._parse_select(inside_parens=True)
+                self._merge_subquery(stmt, sub, is_exists=True)
+                self.match_punct(")")
+            else:
+                self._skip_balanced_parens()
+            return []
+
         if self.match_punct("("):
             sub_clauses: list[tuple[PredicateAtom, ...]] = [()]
             self._parse_bool_or(stmt, sub_clauses, all_cols)
             self.match_punct(")")
             return [c for c in sub_clauses if c]
 
-        if self.peek().kind == TokenKind.IDENT and self.peek().is_kw("EXISTS", "NOT"):
-            if self.match_kw("NOT") and self.match_kw("EXISTS"):
-                self._warn_unsupported("NOT EXISTS subquery predicate is not fully modeled", self.peek().line)
-                self._skip_balanced_parens()
-                return []
-            if self.match_kw("EXISTS"):
-                self._warn_unsupported("EXISTS subquery predicate is not fully modeled", self.peek().line)
-                self._skip_balanced_parens()
-                return []
-
-        if self.peek().kind != TokenKind.IDENT:
+        if self.peek().kind not in (TokenKind.IDENT, TokenKind.NUMBER, TokenKind.OP):
             return []
 
-        tbl_alias, col = self._parse_col_ref()
-        tbl = self._resolve_table(tbl_alias, stmt.table_aliases, stmt.primary_table)
-        all_cols.add((tbl, col))
+        # Peek ahead for IS [NOT] NULL / [NOT] IN / BETWEEN on a plain column reference.
+        saved_pos = self.pos
+        if self.peek().kind == TokenKind.IDENT:
+            tbl_alias, col = self._parse_col_ref()
+            tbl = self._resolve_table(tbl_alias, stmt.table_aliases, stmt.primary_table)
+            if self.match_kw("IS"):
+                all_cols.add((tbl, col))
+                negated = self.match_kw("NOT")
+                if self.match_kw("NULL"):
+                    op = "IS_NOT_NULL" if negated else "IS_NULL"
+                    return [(PredicateAtom(tbl, col, op),)]
+                return []
 
-        if self.match_kw("IS"):
-            negated = self.match_kw("NOT")
-            if self.match_kw("NULL"):
-                op = "IS_NOT_NULL" if negated else "IS_NULL"
-                return [(PredicateAtom(tbl, col, op),)]
+            if self.peek().is_kw("NOT") and self.peek(1).is_kw("IN"):
+                all_cols.add((tbl, col))
+                self.advance()
+                self.advance()
+                return self._parse_in_rhs(stmt, tbl, col, negated=True)
+
+            if self.match_kw("IN"):
+                all_cols.add((tbl, col))
+                return self._parse_in_rhs(stmt, tbl, col, negated=False)
+
+            if self.match_kw("BETWEEN"):
+                all_cols.add((tbl, col))
+                low = self._parse_literal()
+                self.match_kw("AND")
+                high = self._parse_literal()
+                atoms: list[PredicateAtom] = []
+                if low is not None:
+                    atoms.append(PredicateAtom(tbl, col, ">=", value=low))
+                if high is not None:
+                    atoms.append(PredicateAtom(tbl, col, "<=", value=high))
+                return [tuple(atoms)] if atoms else []
+
+            self.pos = saved_pos
+
+        lhs = self._parse_linear_expr(stmt, all_cols)
+        if lhs is None:
             return []
-
-        negated = self.match_kw("NOT")
-        if self.match_kw("IN"):
-            vals: list[LiteralVal] = []
-            if self.match_punct("("):
-                if self.peek().is_kw("SELECT"):
-                    self._warn_unsupported("Subquery in IN clause is not fully modeled", self.peek().line)
-                    self._skip_subquery_inside_parens()
-                    return []
-                while self.peek().kind != TokenKind.EOF and not (
-                    self.peek().kind == TokenKind.PUNCT and self.peek().value == ")"
-                ):
-                    lv = self._parse_literal()
-                    if lv is not None:
-                        vals.append(lv)
-                    elif not self.match_punct(","):
-                        self.advance()
-                    self.match_punct(",")
-                self.match_punct(")")
-            op = "NOT_IN" if negated else "IN"
-            return [(PredicateAtom(tbl, col, op, values=tuple(vals)),)]
-
-        if self.match_kw("BETWEEN"):
-            low = self._parse_literal()
-            self.match_kw("AND")
-            high = self._parse_literal()
-            atoms: list[PredicateAtom] = []
-            if low is not None:
-                atoms.append(PredicateAtom(tbl, col, ">=", value=low))
-            if high is not None:
-                atoms.append(PredicateAtom(tbl, col, "<=", value=high))
-            return [tuple(atoms)] if atoms else []
 
         op_tok = self.match_op("=", "!=", "<>", "<", "<=", ">", ">=")
         if op_tok is None:
             return []
         op = "!=" if op_tok.value == "<>" else op_tok.value
-        val = self._parse_literal()
-        if val is not None:
-            return [(PredicateAtom(tbl, col, op, value=val),)]
-        if self.peek().kind == TokenKind.IDENT:
-            rtbl_alias, rcol = self._parse_col_ref()
-            rtbl = self._resolve_table(rtbl_alias, stmt.table_aliases, stmt.primary_table)
-            all_cols.add((rtbl, rcol))
-        return []
+
+        rhs = self._parse_linear_expr(stmt, all_cols)
+        if rhs is None:
+            return []
+
+        return self._build_comparison_atom(lhs, op, rhs)
+
+    def _parse_in_rhs(
+        self,
+        stmt: Statement,
+        tbl: str,
+        col: str,
+        negated: bool,
+    ) -> list[tuple[PredicateAtom, ...]]:
+        vals: list[LiteralVal] = []
+        if self.match_punct("("):
+            if self.peek().is_kw("SELECT"):
+                sub = self._parse_select(inside_parens=True)
+                self._merge_subquery(stmt, sub, is_exists=True)
+                self.match_punct(")")
+                return []
+            while self.peek().kind != TokenKind.EOF and not (
+                self.peek().kind == TokenKind.PUNCT and self.peek().value == ")"
+            ):
+                lv = self._parse_literal()
+                if lv is not None:
+                    vals.append(lv)
+                elif not self.match_punct(","):
+                    self.advance()
+                self.match_punct(",")
+            self.match_punct(")")
+        op = "NOT_IN" if negated else "IN"
+        return [(PredicateAtom(tbl, col, op, values=tuple(vals)),)]
 
     def _skip_subquery_inside_parens(self) -> None:
         depth = 1
@@ -719,7 +1057,7 @@ class _Parser:
             elif tok.kind == TokenKind.PUNCT and tok.value == ")":
                 depth -= 1
 
-    def _parse_insert(self) -> Statement:
+    def _parse_insert(self, inside_parens: bool = False) -> Statement:
         start_tok = self.advance()
         stmt = Statement(kind="INSERT", line=start_tok.line)
         self.match_kw("INTO")
@@ -756,10 +1094,13 @@ class _Parser:
             for c, v in zip(cols, vals):
                 stmt.inserted_values[c] = v
         elif self.peek().is_kw("SELECT"):
-            self._warn_unsupported("INSERT ... SELECT is simplified", start_tok.line)
+            sub = self._parse_select(inside_parens=inside_parens)
+            self._merge_subquery(stmt, sub)
 
         while self.peek().kind != TokenKind.EOF:
             tok = self.peek()
+            if inside_parens and tok.kind == TokenKind.PUNCT and tok.value == ")":
+                break
             if tok.kind == TokenKind.PUNCT and tok.value == ";":
                 self.advance()
                 break
@@ -774,7 +1115,7 @@ class _Parser:
                         elif self.match_kw("UPDATE"):
                             stmt.on_conflict_action = "DO UPDATE"
                             if self.match_kw("SET"):
-                                self._parse_assignments(stmt, tbl)
+                                self._parse_assignments(stmt, tbl, inside_parens=inside_parens)
                 continue
             if tok.kind == TokenKind.TX_MARKER or tok.is_kw("COMMIT", "ROLLBACK", "SELECT", "INSERT", "UPDATE", "DELETE"):
                 break
@@ -782,8 +1123,10 @@ class _Parser:
 
         return stmt
 
-    def _parse_assignments(self, stmt: Statement, tbl: str) -> None:
+    def _parse_assignments(self, stmt: Statement, tbl: str, inside_parens: bool = False) -> None:
         while self.peek().kind != TokenKind.EOF:
+            if inside_parens and self.peek().kind == TokenKind.PUNCT and self.peek().value == ")":
+                break
             if self.peek().is_kw("WHERE", "RETURNING", "ON"):
                 break
             if self.peek().kind == TokenKind.PUNCT and self.peek().value == ";":
@@ -796,13 +1139,21 @@ class _Parser:
             if not self.match_op("="):
                 continue
 
-            # Inspect RHS up to comma/WHERE/RETURNING/semi to detect literals and atomic col = col +/- expr.
             rhs_tokens: list[Token] = []
+            depth = 0
             while self.peek().kind != TokenKind.EOF:
                 tok = self.peek()
-                if tok.kind == TokenKind.PUNCT and tok.value in (",", ";"):
-                    break
-                if tok.is_kw("WHERE", "RETURNING"):
+                if tok.kind == TokenKind.PUNCT:
+                    if tok.value == "(":
+                        depth += 1
+                    elif tok.value == ")":
+                        if depth == 0 and inside_parens:
+                            break
+                        if depth > 0:
+                            depth -= 1
+                    elif tok.value in (",", ";") and depth == 0:
+                        break
+                if depth == 0 and tok.is_kw("WHERE", "RETURNING"):
                     break
                 rhs_tokens.append(self.advance())
 
@@ -841,7 +1192,7 @@ class _Parser:
 
             self.match_punct(",")
 
-    def _parse_update(self) -> Statement:
+    def _parse_update(self, inside_parens: bool = False) -> Statement:
         start_tok = self.advance()
         stmt = Statement(kind="UPDATE", line=start_tok.line)
         tbl = self._parse_table_name()
@@ -851,7 +1202,7 @@ class _Parser:
             stmt.table_aliases[self.advance().value.lower()] = tbl
 
         if self.match_kw("SET"):
-            self._parse_assignments(stmt, tbl)
+            self._parse_assignments(stmt, tbl, inside_parens=inside_parens)
 
         if self.match_kw("WHERE"):
             stmt.predicate = self._parse_predicate(stmt)
@@ -861,10 +1212,10 @@ class _Parser:
         if (pred_cols & VERSION_COLUMNS) and (written & VERSION_COLUMNS):
             stmt.optimistic_lock = True
 
-        self._consume_until_semi()
+        self._consume_until_semi_or_rparen(inside_parens)
         return stmt
 
-    def _parse_delete(self) -> Statement:
+    def _parse_delete(self, inside_parens: bool = False) -> Statement:
         start_tok = self.advance()
         stmt = Statement(kind="DELETE", line=start_tok.line)
         self.match_kw("FROM")
@@ -883,7 +1234,7 @@ class _Parser:
         if self.match_kw("WHERE"):
             stmt.predicate = self._parse_predicate(stmt)
 
-        self._consume_until_semi()
+        self._consume_until_semi_or_rparen(inside_parens)
         return stmt
 
 
