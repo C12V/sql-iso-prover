@@ -1,5 +1,7 @@
 # sql-iso-prover
 
+[![CI](https://github.com/C12V/sql-iso-prover/actions/workflows/ci.yml/badge.svg)](https://github.com/C12V/sql-iso-prover/actions/workflows/ci.yml)
+
 Analisador estatico em Python 3.13 (apenas stdlib) para deteccao de anomalias de isolamento transacional via Dependency Serialization Graph (DSG). Le arquivos `.sql` ou modulos `.py`, elimina falsos positivos com poda semantica em quatro camadas, resolve restricoes lineares de diferenca via Bellman-Ford, sintetiza contra-exemplos de intercalacao, reproduz falhas concorrentemente com `threading.Barrier` e calcula o menor conjunto de correcoes por custo total (Minimum Hitting Set).
 
 ## Recursos
