@@ -38,4 +38,4 @@ python3 -m unittest discover -s tests -v
 
 ## Licença
 
-MIT - 2026 Carlos.
+Apache License 2.0 — Copyright (c) 2026 Carlos (C12V). Consulte [LICENSE](LICENSE) e [NOTICE](NOTICE).
